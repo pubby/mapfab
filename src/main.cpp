@@ -6,9 +6,11 @@
 #include <wx/mstream.h>
 #include <wx/clipbrd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <cstring>
 #include <map>
+#include <vector>
 
 #include "2d/geometry.hpp"
 
@@ -242,6 +244,8 @@ private:
     void refresh_tab();
 
     void on_close(wxCloseEvent& event);
+
+    void refresh_tool_bitmaps();
 
     template<undo_type_t U>
     void on_undo(wxCommandEvent& event)
@@ -756,6 +760,68 @@ bool app_t::OnInit()
     return true;
 } 
 
+// The tool icons are black symbols on an opaque white background, which shows up as
+// white boxes on dark themes such as macOS dark mode. Make the white transparent and
+// draw the symbol in the current text colour, so the icons suit light and dark themes.
+static wxBitmap make_tool_bitmap(char const* name, unsigned char const* data, std::size_t size)
+{
+    wxMemoryInputStream stream(data, size);
+    wxImage img;
+    if(!img.LoadFile(stream, wxBITMAP_TYPE_PNG))
+        throw std::runtime_error(name);
+    if(!img.HasAlpha())
+        img.InitAlpha();
+
+    int const w = img.GetWidth();
+    int const h = img.GetHeight();
+    unsigned char* const rgb = img.GetData();
+    unsigned char* const alpha = img.GetAlpha();
+
+    // How much of each pixel the symbol covers: black fully, white not at all.
+    std::vector<unsigned> cover(w * h);
+    for(int i = 0; i < w * h; ++i)
+    {
+        unsigned char const* p = rgb + 3 * i;
+        unsigned const lightness = (p[0] * 299u + p[1] * 587u + p[2] * 114u) / 1000u;
+        cover[i] = alpha[i] * (255u - lightness) / 255u;
+    }
+
+    wxColour const ink = wxSystemSettings::GetColour(wxSYS_COLOUR_BTNTEXT);
+    // A light (dark mode) symbol also gets a thin black outline, because wxOSX shows
+    // the selected tool on a light grey square, where a light symbol alone is faint.
+    bool const outline = (ink.Red() * 299 + ink.Green() * 587 + ink.Blue() * 114) / 1000 > 128;
+
+    for(int y = 0; y < h; ++y)
+    for(int x = 0; x < w; ++x)
+    {
+        int const i = y * w + x;
+        unsigned const a = cover[i];
+        unsigned o = 0; // the outline: the symbol grown by one pixel
+        if(outline)
+            for(int ny = std::max(y - 1, 0); ny <= std::min(y + 1, h - 1); ++ny)
+            for(int nx = std::max(x - 1, 0); nx <= std::min(x + 1, w - 1); ++nx)
+                o = std::max(o, cover[ny * w + nx]);
+
+        // The symbol in ink colour, over the black outline.
+        unsigned const total = a + o * (255u - a) / 255u;
+        unsigned char* p = rgb + 3 * i;
+        p[0] = total ? ink.Red() * a / total : ink.Red();
+        p[1] = total ? ink.Green() * a / total : ink.Green();
+        p[2] = total ? ink.Blue() * a / total : ink.Blue();
+        alpha[i] = total;
+    }
+    return wxBitmap(img);
+}
+#define MAKE_TOOL_BITMAP(x) make_tool_bitmap(#x, x, x##_size)
+
+// Recolour the tool icons, e.g. after the system switched between light and dark mode.
+void frame_t::refresh_tool_bitmaps()
+{
+    tool_bar->SetToolNormalBitmap(ID_TOOL_STAMP, MAKE_TOOL_BITMAP(src_img_stamp_png));
+    tool_bar->SetToolNormalBitmap(ID_TOOL_DROPPER, MAKE_TOOL_BITMAP(src_img_dropper_png));
+    tool_bar->SetToolNormalBitmap(ID_TOOL_SELECT, MAKE_TOOL_BITMAP(src_img_select_png));
+}
+
 frame_t::frame_t()
 : wxFrame(nullptr, wxID_ANY, "MapFab", wxDefaultPosition, wxSize(800, 600))
 {
@@ -810,21 +876,14 @@ frame_t::frame_t()
  
     model.status_bar = CreateStatusBar();
 
-    auto const make_bitmap = [&](char const* name, unsigned char const* data, std::size_t size)
-    {
-        wxMemoryInputStream stream(data, size);
-        wxImage img;
-        if(!img.LoadFile(stream, wxBITMAP_TYPE_PNG))
-            throw std::runtime_error(name);
-        return wxBitmap(img);
-    };
-#define MAKE_BITMAP(x) make_bitmap(#x, x, x##_size)
-
     tool_bar = new wxToolBar(this, wxID_ANY);
     tool_bar->SetWindowStyle(wxTB_VERTICAL);
-    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_STAMP, "Stamp", MAKE_BITMAP(src_img_stamp_png)));
-    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_DROPPER, "Dropper", MAKE_BITMAP(src_img_dropper_png)));
-    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_SELECT, "Select", MAKE_BITMAP(src_img_select_png)));
+    // The icons are 32x32. Say so before adding tools: wxOSX sizes each tool button when
+    // it is added (the default is 16x16), so the icons would otherwise overlap.
+    tool_bar->SetToolBitmapSize(wxSize(32, 32));
+    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_STAMP, "Stamp", MAKE_TOOL_BITMAP(src_img_stamp_png)));
+    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_DROPPER, "Dropper", MAKE_TOOL_BITMAP(src_img_dropper_png)));
+    tools.push_back(tool_bar->AddRadioTool(ID_TOOL_SELECT, "Select", MAKE_TOOL_BITMAP(src_img_select_png)));
     tool_bar->Realize();
 
     notebook = new wxNotebook(this, wxID_ANY, wxDefaultPosition, wxSize(600, 300));
@@ -881,6 +940,11 @@ frame_t::frame_t()
     Bind(wxEVT_TOOL, &frame_t::on_tool<TOOL_STAMP>, this, ID_TOOL_STAMP);
     Bind(wxEVT_TOOL, &frame_t::on_tool<TOOL_DROPPER>, this, ID_TOOL_DROPPER);
     Bind(wxEVT_TOOL, &frame_t::on_tool<TOOL_SELECT>, this, ID_TOOL_SELECT);
+    Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& event)
+    {
+        refresh_tool_bitmaps();
+        event.Skip();
+    });
 
     Bind(wxEVT_CLOSE_WINDOW, &frame_t::on_close, this);
     Bind(wxEVT_FSWATCHER, &frame_t::on_watcher, this);
